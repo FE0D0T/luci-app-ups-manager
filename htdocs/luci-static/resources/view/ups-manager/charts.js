@@ -18,11 +18,14 @@ var callGetStatus = rpc.declare({
 	expect: { '': {} }
 });
 
+// range is passed to rpcd get_history; the backend downsamples the CSV into
+// time buckets so the reply stays small enough for ubus (see notes in
+// root/usr/libexec/rpcd/luci.ups-manager). h is the client-side window.
 var RANGES = [
-	{ h: 1,   label: '1 час',   range: 'raw' },
-	{ h: 6,   label: '6 часов', range: 'minute' },
-	{ h: 24,  label: '24 часа', range: 'minute' },
-	{ h: 168, label: '7 дней',  range: 'minute' }
+	{ h: 1,   label: '1 час',   range: '1h' },
+	{ h: 6,   label: '6 часов', range: '6h' },
+	{ h: 24,  label: '24 часа', range: '24h' },
+	{ h: 168, label: '7 дней',  range: '7d' }
 ];
 
 var CHARTS = [
@@ -149,6 +152,7 @@ return view.extend({
 	autoRefresh: true,
 	chartCtx: {},
 	chartTip: {},
+	busy: false,
 
 	load: function() {
 		return Promise.all([
@@ -286,12 +290,16 @@ return view.extend({
 
 		// Auto refresh every 30 s (reads tmpfs via rpcd, no flash writes)
 		poll.add(function() {
-			if (!self.autoRefresh) return Promise.resolve();
+			if (!self.autoRefresh || self.busy) return Promise.resolve();
+			self.busy = true;
 			var range = RANGES[self.rangeIdx].range;
 			return Promise.all([callGetHistory(range), callGetStatus()]).then(function(r) {
+				self.busy = false;
 				self.historyData = (r[0] && r[0].points) ? r[0].points : self.historyData;
 				self.currentStatus = r[1] || self.currentStatus;
 				self.drawAll();
+			}).catch(function() {
+				self.busy = false;
 			});
 		}, 30);
 
@@ -301,9 +309,13 @@ return view.extend({
 	changeRange: function(idx, btn) {
 		this.rangeIdx = idx;
 		var self = this;
+		self.busy = true;
 		callGetHistory(RANGES[idx].range).then(function(res) {
+			self.busy = false;
 			self.historyData = (res && res.points) ? res.points : [];
 			self.drawAll();
+		}).catch(function() {
+			self.busy = false;
 		});
 		var parent = btn.parentElement;
 		var btns = parent.querySelectorAll('button');
@@ -319,11 +331,15 @@ return view.extend({
 	refreshData: function() {
 		var self = this;
 		var range = RANGES[self.rangeIdx].range;
+		self.busy = true;
 		return Promise.all([callGetHistory(range), callGetStatus()]).then(function(res) {
+			self.busy = false;
 			self.historyData = (res[0] && res[0].points) ? res[0].points : self.historyData;
 			self.currentStatus = res[1] || self.currentStatus;
 			self.drawAll();
 			ui.addNotification(null, E('p', {}, _('График истории обновлён')), 'info');
+		}).catch(function() {
+			self.busy = false;
 		});
 	},
 

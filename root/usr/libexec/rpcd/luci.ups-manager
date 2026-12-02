@@ -467,20 +467,102 @@ status_json_field() {
 	awk -F"\"$1\":" '{print $2}' "$STATUS_FILE" | awk -F'[,}]' '{print $1}' | tr -d ' ' 2>/dev/null
 }
 
+# Downsample history so the ubus reply stays small.
+# A single rpcd reply is written to ubusd in one writev; replies above a few
+# hundred kB break rpcd's ubus connection (rpcd drops out of "ubus list" and
+# LuCI login stops working until rpcd is restarted). Measured on the router:
+# a ~650 kB reply is fine, a ~900 kB reply (646 kB JSON) kills rpcd.
+# So points are aggregated into time buckets and the point count is capped.
+MAX_POINTS=700
+MAX_EVENTS=150
+
 get_history() {
 	local csv_file="${RUNTIME_DIR}/history.csv"
-	[ "$1" = "minute" ] && csv_file="${RUNTIME_DIR}/history_1m.csv"
+	local window=0
+	local minbucket=10
+
+	case "$1" in
+		minute) csv_file="${RUNTIME_DIR}/history_1m.csv"; minbucket=60 ;;
+		1h) csv_file="${RUNTIME_DIR}/history.csv"; window=3600; minbucket=10 ;;
+		6h) csv_file="${RUNTIME_DIR}/history_1m.csv"; window=21600; minbucket=60 ;;
+		24h) csv_file="${RUNTIME_DIR}/history_1m.csv"; window=86400; minbucket=120 ;;
+		7d) csv_file="${RUNTIME_DIR}/history_1m.csv"; window=604800; minbucket=240 ;;
+		*) csv_file="${RUNTIME_DIR}/history.csv"; minbucket=10 ;;
+	esac
 
 	if [ -s "$csv_file" ]; then
-		awk -F',' 'BEGIN{printf "{\"points\":["; f=0} NF>=7 {
-			if (f) printf ",";
-			f=1;
-			vmin=0; obc=0; ifq=0; ofq=0; tp=0; bv=0;
+		local now cutoff span bucket first last
+		now=$(date +%s)
+		if [ "$window" -gt 0 ]; then
+			cutoff=$((now - window))
+			span=$window
+		else
+			cutoff=0
+			first=$(head -n 1 "$csv_file" | cut -d, -f1)
+			last=$(tail -n 1 "$csv_file" | cut -d, -f1)
+			span=$((last - first))
+		fi
+		# Buckets get MAX_POINTS - MAX_EVENTS slots, the rest is reserved for
+		# ob-change events and the newest reading, so the tail is never cut.
+		bucket=$((span / (MAX_POINTS - MAX_EVENTS) + 1))
+		[ "$bucket" -lt "$minbucket" ] && bucket=$minbucket
+
+		awk -F',' -v cutoff="$cutoff" -v bucket="$bucket" -v maxp="$MAX_POINTS" -v maxe="$MAX_EVENTS" '
+		function pt(t, v, vo, c, l, p, ob, vmin, obc, ifq, ofq, tp, bv) {
+			if (nout >= lim) return;
+			if (nout && t == last_t) return;
+			if (nout) printf ",";
+			printf "{\"t\":%d,\"v\":%.1f,\"vo\":%.1f,\"c\":%.1f,\"l\":%.1f,\"p\":%.1f,\"ob\":%d,\"vmin\":%.1f,\"obc\":%.1f,\"ifq\":%.1f,\"ofq\":%.1f,\"temp\":%.1f,\"bv\":%.1f}", t, v, vo, c, l, p, ob, vmin, obc, ifq, ofq, tp, bv;
+			nout++;
+			last_t=t;
+		}
+		function ptEvent(i) {
+			pt(et[i], ev[i], evo[i], ec[i], el[i], ep[i], eob[i], evmin[i], eobc[i], eifq[i], eofq[i], etp[i], ebv[i]);
+		}
+		BEGIN{ printf "{\"points\":["; prev=-1; ne=0; nout=0; last_t=-1; lim=maxp-1; bmin=-1; bmax=-1 }
+		NF>=7 {
+			t=$1+0
+			if (t < cutoff) next
+			v=$2+0; vo=$3+0; c=$4+0; l=$5+0; p=$6+0; ob=$7+0
+			vmin=0; obc=0; ifq=0; ofq=0; tp=0; bv=0
 			if (NF>=13) { vmin=$8+0; obc=$9+0; ifq=$10+0; ofq=$11+0; tp=$12+0; bv=$13+0 }
 			else if (NF>=11) { ifq=$8+0; ofq=$9+0; tp=$10+0; bv=$11+0 }
 			else if (NF>=9) { vmin=$8+0; obc=$9+0 }
-			printf "{\"t\":%d,\"v\":%s,\"vo\":%s,\"c\":%s,\"l\":%s,\"p\":%s,\"ob\":%s,\"vmin\":%s,\"obc\":%s,\"ifq\":%s,\"ofq\":%s,\"temp\":%s,\"bv\":%s}", $1+0, $2+0, $3+0, $4+0, $5+0, $6+0, $7+0, vmin, obc, ifq, ofq, tp, bv
-		} END{printf "]}"}' "$csv_file"
+			b=int(t/bucket)
+			if (bmin < 0) bmin=b
+			bmax=b
+			sv[b]+=v; svo[b]+=vo; sc[b]+=c; sl[b]+=l; sp[b]+=p
+			sifq[b]+=ifq; sofq[b]+=ofq; stp[b]+=tp; sbv[b]+=bv
+			if (obc > mxobc[b]) mxobc[b]=obc
+			cnt[b]++
+			if (!(b in mn) || vmin < mn[b]) mn[b]=vmin
+			if (ob > obf[b]) obf[b]=ob
+			if (prev < 0) prev=ob
+			else if (ob != prev) {
+				if (ne < maxe) {
+					ne++
+					et[ne]=t; ev[ne]=v; evo[ne]=vo; ec[ne]=c; el[ne]=l; ep[ne]=p
+					eob[ne]=ob; evmin[ne]=vmin; eobc[ne]=obc; eifq[ne]=ifq
+					eofq[ne]=ofq; etp[ne]=tp; ebv[ne]=bv
+				}
+				prev=ob
+			}
+			lT=t; lV=v; lVo=vo; lC=c; lL=l; lP=p; lOB=ob
+			lVmin=vmin; lOBc=obc; lIfq=ifq; lOfq=ofq; lTp=tp; lBv=bv
+		}
+		END{
+			ei=1
+			for (b=bmin; b<=bmax && nout < lim; b++) {
+				bs=b*bucket
+				while (ei <= ne && et[ei] <= bs) { ptEvent(ei); ei++ }
+				if (cnt[b] > 0) {
+					pt(bs, sv[b]/cnt[b], svo[b]/cnt[b], sc[b]/cnt[b], sl[b]/cnt[b], sp[b]/cnt[b], obf[b], (b in mn ? mn[b] : 0), mxobc[b], sifq[b]/cnt[b], sofq[b]/cnt[b], stp[b]/cnt[b], sbv[b]/cnt[b])
+				}
+			}
+			while (ei <= ne) { ptEvent(ei); ei++ }
+			if (lT > 0) { lim=maxp; pt(lT, lV, lVo, lC, lL, lP, lOB, lVmin, lOBc, lIfq, lOfq, lTp, lBv) }
+			printf "]}"
+		}' "$csv_file"
 		echo ""
 		return 0
 	fi
