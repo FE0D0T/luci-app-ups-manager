@@ -134,6 +134,13 @@ start_service() {
 		killall upsd 2>/dev/null || true
 		killall "$driver" 2>/dev/null || true
 		sleep 2
+		# Живой blazer_usb/usbhid traps SIGTERM and refuses to exit, so after a
+		# graceful window finish the driver with SIGKILL and remove its stale
+		# pid/socket files, otherwise upsdrvctl sees "driver running" and a
+		# duplicate driver is started on the same USB port.
+		killall -9 "$driver" 2>/dev/null || true
+		rm -f /var/run/nut/"${driver}-"* 2>/dev/null || true
+		sleep 1
 		( /usr/sbin/upsdrvctl start </dev/null >/dev/null 2>&1 1000>&- & )
 		sleep 5
 		( /usr/sbin/upsd </dev/null >/dev/null 2>&1 1000>&- & )
