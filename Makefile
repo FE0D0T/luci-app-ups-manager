@@ -8,7 +8,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-ups-manager
 PKG_VERSION:=1.0.12
-PKG_RELEASE:=3
+PKG_RELEASE:=4
 PKG_LICENSE:=GPL-2.0-or-later
 PKG_MAINTAINER:=Gilbert Liu & Contributors
 
@@ -28,6 +28,7 @@ if [ -z "$${IPKG_INSTROOT}" ]; then
 	chmod 755 /etc/uci-defaults/80_ups_manager 2>/dev/null || true
 	chmod 755 /usr/bin/ups-manager-* 2>/dev/null || true
 	chmod 755 /usr/libexec/rpcd/luci.ups-manager 2>/dev/null || true
+	chmod 755 /etc/hotplug.d/usb/90-ups-restart 2>/dev/null || true
 	/etc/uci-defaults/80_ups_manager 2>/dev/null || true
 	/etc/init.d/ups-manager enable >/dev/null 2>&1 || true
 	(/etc/init.d/ups-manager restart >/tmp/ups-manager-postinst.log 2>&1 </dev/null &) || true

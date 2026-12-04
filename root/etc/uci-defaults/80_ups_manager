@@ -21,6 +21,17 @@ fi
 
 uci commit ups_manager
 
+# The package starts the driver as root, because libusb access to
+# /dev/bus/usb (root:root 0660) is required, so the driver state socket
+# /var/run/nut/<driver>-<name> is created as root:root. OpenWrt's nut-server
+# defaults upsd to user nut, which cannot read that socket and logs
+# "Permission denied", leaving upsc without data. Align the NUT server
+# configuration with the model this package uses.
+if uci -q get nut_server.@upsd[0] >/dev/null 2>&1; then
+    uci -q set nut_server.@upsd[0].runas='root'
+    uci -q commit nut_server
+fi
+
 # Create runtime directories in tmpfs
 mkdir -p /tmp/run/ups-manager /tmp/log/ups-manager 2>/dev/null
 

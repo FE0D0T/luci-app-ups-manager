@@ -1,0 +1,40 @@
+#!/bin/sh
+# Auto-recover the NUT driver after a physical USB replug.
+#
+# This package owns the driver through upsdrvctl, not through UCI
+# nut_server driver sections, so the standard hotplug rule
+# /etc/hotplug.d/usb/30-libhid-ups never restarts it: that rule only
+# iterates UCI nut_server sections of type driver, and this package
+# creates none of them.
+#
+# Drivers such as blazer_usb trap SIGTERM while they keep the USB handle,
+# so a running driver must be killed with SIGKILL and started from scratch.
+# Without this rule a driver started with port = auto never re-scans the
+# bus, the device number changes after replug, and upsd reports
+# "Data for UPS [x] is stale - check driver" forever.
+
+[ "$ACTION" = "add" ] || exit 0
+
+DRIVER=$(uci -q get ups_manager.ups.driver)
+VENDORID=$(uci -q get ups_manager.ups.vendorid)
+PRODUCTID=$(uci -q get ups_manager.ups.productid)
+[ -n "$DRIVER" ] && [ -n "$VENDORID" ] && [ -n "$PRODUCTID" ] || exit 0
+
+# UCI stores the ids as zero-padded hex ("0665"), $PRODUCT is not padded
+# ("665/5161/2"), so strip leading zeros before comparing.
+strip=$(printf '%s' "$VENDORID" | sed 's/^0*//')
+[ -n "$strip" ] && VENDORID="$strip"
+strip=$(printf '%s' "$PRODUCTID" | sed 's/^0*//')
+[ -n "$strip" ] && PRODUCTID="$strip"
+
+case "$PRODUCT" in
+	"$VENDORID"/"$PRODUCTID"/*)
+		sleep 2
+		killall -9 "$DRIVER" 2>/dev/null
+		sleep 1
+		rm -f /var/run/nut/"$DRIVER"-* 2>/dev/null
+		( /usr/sbin/upsdrvctl start </dev/null >/dev/null 2>&1 1000>&- & )
+		;;
+esac
+
+exit 0
